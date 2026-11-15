@@ -1,0 +1,11 @@
+#+TITLE: wkb-copilot
+
+GitHub Copilot ghost-text completion via copilot-language-server.
+
+A package for [[https://github.com/lf-araujo/wkbenchless][wkbenchless]]. Install it from the editor with
+=M-x package-install= (or =wkbenchless ctl package-install wkb-copilot=).
+
+* What it does
+GitHub Copilot ghost-text completion through the standalone
+=copilot-language-server= binary (no Node). =copilot-login=, =copilot-status=,
+=copilot-suggest= (M-\), =copilot-accept=; Tab accepts a suggestion.

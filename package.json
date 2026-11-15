@@ -1,0 +1,8 @@
+{
+  "name": "wkb-copilot",
+  "version": "0.1.0",
+  "description": "GitHub Copilot ghost-text completion via copilot-language-server",
+  "kind": "native",
+  "entry": "copilot.nim",
+  "requires": []
+}
