@@ -12,17 +12,27 @@
 ##   copilot-accept   -- insert the last suggestion at the cursor
 ##   copilot-signout  -- sign out
 ##
-## STATUS: login + request plumbing are wired; true inline "ghost text" (greyed,
-## Tab-to-accept in place) needs a virtual-text hook in SynEdit -- next step.
-## Protocol method names follow the Copilot agent; adjust if your server differs.
+## Ghost suggestions as you type: after a pause in typing (gCopilotDelay), the
+## buffer goes to the server and the request is left running -- typing never
+## waits for it. The reply arrives on the editor's tick and is shown greyed
+## after the cursor (Tab accepts) only if nothing changed meanwhile. Only the
+## part not yet typed is shown: the server's text replaces its `range`, which
+## starts where the word began. No suggestions on a line that is only a
+## comment; a code line with a trailing comment still gets them.
 
 import wkbcore
-import std/[json, strutils, os]
+import std/[json, strutils, os, times]
 
 var
   gCopilotCmd* = "copilot-language-server --stdio"   ## edit if the binary is elsewhere
+  gCopilotDelay* = 0.3                               ## seconds of no typing before asking
   cop: LspClient                                     ## the running server, or nil
-  gSuggestion: string                                ## last suggestion text
+  gSuggestion: string                                ## the shown suggestion (the untyped part)
+  editSerial = 0               ## bumps on every edit: a reply for an older one is dropped
+  editedAt = 0.0               ## when the last edit happened (0 = no request due)
+  inFlight = -1                ## id of the inlineCompletion request waiting for a reply
+  inFlightAt = 0.0
+  asked: tuple[serial, line, col: int]   ## the state that request was made for
 
 proc pick(n: JsonNode; keys: varargs[string]): string =
   ## First present, non-empty string among `keys` in object `n`.
@@ -98,20 +108,48 @@ proc copilotSignout(app: var App) =
   discard cop.request("signOut", %*{})
   app.msg = "copilot: signed out"
 
-proc suggestionOf(r: JsonNode): string =
-  ## Pull the insert text out of an inlineCompletion / getCompletions result,
-  ## tolerating the several shapes servers return.
+proc suggestionOf(r: JsonNode; lineText: string; col: int): string =
+  ## The part of the first suggestion not yet typed. A server's text replaces
+  ## its `range`, which starts where the word began: typing "sou" for
+  ## "source(" gives text "source(" from the word's start, so the ghost is
+  ## "rce(" -- not "source(" again after the cursor. "" when there is nothing,
+  ## or the text does not continue what is typed. Tolerates the several result
+  ## shapes servers return (inlineCompletion / getCompletions).
   if r == nil: return ""
   let items = if r.kind == JArray: r
               elif r.kind == JObject and r{"items"} != nil: r{"items"}
               elif r.kind == JObject and r{"completions"} != nil: r{"completions"}
               else: newJArray()
-  if items.kind == JArray and items.len > 0:
-    let it = items[0]
-    result = pick(it, "insertText", "text", "displayText")
-    if result.len == 0:
-      let ins = it{"insertText"}
-      if ins != nil and ins.kind == JObject: result = pick(ins, "value")
+  if items.kind != JArray or items.len == 0: return ""
+  let it = items[0]
+  var text = pick(it, "insertText", "text", "displayText")
+  if text.len == 0:
+    let ins = it{"insertText"}
+    if ins != nil and ins.kind == JObject: text = pick(ins, "value")
+  if text.len == 0: return ""
+  var start = col
+  let rng = it{"range"}
+  if rng != nil and rng.kind == JObject and rng{"start", "character"} != nil:
+    start = clamp(rng{"start", "character"}.getInt, 0, col)
+  let typed = if col <= lineText.len: lineText[start ..< col] else: ""
+  if text.startsWith(typed): text[typed.len .. ^1] else: ""
+
+proc commentStarts(lang: string): seq[string] =
+  ## How a full-line comment begins in `lang` (the buffer's language).
+  case lang.toLowerAscii
+  of "c", "cpp", "c++", "java", "javascript", "js", "typescript", "ts", "go",
+     "rust", "zig", "swift", "kotlin", "scala", "csharp", "cs", "dart": @["//"]
+  of "sql", "lua", "haskell", "elm": @["--"]
+  of "lisp", "scheme", "clojure", "elisp", "emacs-lisp", "racket": @[";"]
+  of "latex", "tex", "matlab", "octave": @["%"]
+  else: @["#"]                 # R, Python, Julia, shell, Nim, YAML, org, ...
+
+proc onCommentLine(app: App): bool =
+  ## The cursor's line holds only a comment (org's #+keywords are not one).
+  let line = app.ed.getLineText(app.ed.currentLine).strip(trailing = false)
+  if app.docLang == "org" and line.startsWith("#+"): return false
+  for c in commentStarts(app.docLang):
+    if line.startsWith(c): return true
 
 proc copilotSuggest(app: var App) =
   if not ensureCop(app): return
@@ -123,31 +161,50 @@ proc copilotSuggest(app: var App) =
     "textDocument": {"uri": uri},
     "position": {"line": app.ed.currentLine, "character": app.ed.currentCol},
     "context": {"triggerKind": 2}})       # 2 = Automatic
-  let sug = suggestionOf(if resp != nil: resp{"result"} else: nil)
+  let sug = suggestionOf(if resp != nil: resp{"result"} else: nil,
+                         app.ed.getLineText(app.ed.currentLine), app.ed.currentCol)
   if sug.len == 0: (app.msg = "copilot: no suggestion here"; return)
   gSuggestion = sug
   app.setGhostText(sug)                     # greyed inline after the cursor
   app.msg = "copilot: suggestion ready -- Tab / M-x ghost-accept inserts it"
 
-proc copilotAutoSuggest*(app: var App) =
-  ## Always-on ghost suggestion: query copilot after an edit and show the result
-  ## greyed after the cursor. Silent (no status noise); clears the ghost when
-  ## there's nothing to suggest. Only fires once the server is up (lazy start).
-  if app.filePath.len == 0: return
+proc copilotEdited*(app: var App) =
+  ## After an edit: the shown suggestion is stale, and a new request is due
+  ## once typing pauses (copilotTick). Nothing here talks to the server.
+  inc editSerial
+  if gSuggestion.len > 0:
+    gSuggestion = ""
+    app.setGhostText("")
+  editedAt = epochTime()
+
+proc copilotTick*(app: var App) =
+  ## Every editor tick: take a reply if one came (show it only if nothing
+  ## changed since the request), and send the next request once typing paused.
+  if cop != nil and inFlight >= 0:
+    for m in cop.poll():
+      if m{"id"} != nil and m{"id"}.kind == JInt and m{"id"}.getInt == inFlight:
+        inFlight = -1
+        if asked == (editSerial, app.ed.currentLine.int, app.ed.currentCol.int):
+          let sug = suggestionOf(m{"result"}, app.ed.getLineText(app.ed.currentLine),
+                                 app.ed.currentCol)
+          gSuggestion = sug
+          app.setGhostText(sug)
+    if inFlight >= 0 and epochTime() - inFlightAt > 10.0:
+      inFlight = -1                            # a reply that never came
+  if editedAt == 0.0 or inFlight >= 0 or epochTime() - editedAt < gCopilotDelay:
+    return
+  editedAt = 0.0
+  if app.filePath.len == 0 or onCommentLine(app): return
   if not ensureCop(app): return
   let uri = uriOf(app.filePath)
   let lang = if app.docLang.len > 0: app.docLang else: "plaintext"
   cop.syncDoc(uri, lang, app.ed.fullText())
-  let resp = cop.request("textDocument/inlineCompletion", %*{
+  inFlight = cop.sendRequest("textDocument/inlineCompletion", %*{
     "textDocument": {"uri": uri},
     "position": {"line": app.ed.currentLine, "character": app.ed.currentCol},
     "context": {"triggerKind": 2}})       # 2 = Automatic
-  let sug = suggestionOf(if resp != nil: resp{"result"} else: nil)
-  if sug.len == 0:
-    app.setGhostText("")
-    return
-  gSuggestion = sug
-  app.setGhostText(sug)
+  inFlightAt = epochTime()
+  asked = (editSerial, app.ed.currentLine.int, app.ed.currentCol.int)
 
 proc copilotAccept(app: var App) =
   if gSuggestion.len == 0: (app.msg = "copilot: no pending suggestion"; return)
@@ -170,5 +227,7 @@ proc extend*(app: var App) =
   defcommand("copilot-suggest", "Copilot: suggest at cursor", copilotSuggest)
   defcommand("copilot-accept", "Copilot: insert the last suggestion", copilotAccept)
   bindkey("M-\\", "copilot-suggest")
-  # Always-on ghost suggestions after each edit (silent; lazy server start).
-  addHook("after-edit", proc(a: var App) = copilotAutoSuggest(a))
+  # Ghost suggestions as you type: an edit only marks one due; the request is
+  # sent after a pause and its reply picked up on the tick -- never waited for.
+  addHook("after-edit", proc(a: var App) = copilotEdited(a))
+  addHook("tick", proc(a: var App) = copilotTick(a))
