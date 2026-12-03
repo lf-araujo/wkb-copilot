@@ -74,6 +74,8 @@ proc ensureCop(app: var App): bool =
   true
 
 proc copilotLogin(app: var App) =
+  ## Sign in to GitHub Copilot: shows a URL and a code in the Help pane;
+  ## open the URL, enter the code, then check with copilot-status.
   if not ensureCop(app): return
   let resp = cop.request("signIn", %*{})
   let r = if resp != nil: resp{"result"} else: nil
@@ -95,6 +97,7 @@ proc copilotLogin(app: var App) =
   app.msg = "copilot: open " & url & "  code " & code
 
 proc copilotStatus(app: var App) =
+  ## Show whether Copilot is signed in, and as whom.
   if cop == nil: (app.msg = "copilot: not started -- M-x copilot-login"; return)
   let resp = cop.request("checkStatus", %*{"options": {"localChecksOnly": false}})
   let r = if resp != nil: resp{"result"} else: nil
@@ -104,6 +107,7 @@ proc copilotStatus(app: var App) =
             (if user.len > 0: " (" & user & ")" else: "")
 
 proc copilotSignout(app: var App) =
+  ## Sign out of GitHub Copilot.
   if cop == nil: (app.msg = "copilot: not started"; return)
   discard cop.request("signOut", %*{})
   app.msg = "copilot: signed out"
@@ -152,6 +156,9 @@ proc onCommentLine(app: App): bool =
     if line.startsWith(c): return true
 
 proc copilotSuggest(app: var App) =
+  ## Ask Copilot for a completion at the cursor now; it shows as grey ghost
+  ## text (Tab inserts it). Suggestions also come by themselves when you
+  ## pause typing.
   if not ensureCop(app): return
   if app.filePath.len == 0: (app.msg = "copilot: save the file first"; return)
   let uri = uriOf(app.filePath)
@@ -207,6 +214,7 @@ proc copilotTick*(app: var App) =
   asked = (editSerial, app.ed.currentLine.int, app.ed.currentCol.int)
 
 proc copilotAccept(app: var App) =
+  ## Insert the Copilot suggestion that is showing.
   if gSuggestion.len == 0: (app.msg = "copilot: no pending suggestion"; return)
   app.ed.insertText(gSuggestion)
   app.ed.markChanged()
